@@ -1,0 +1,8 @@
+# 本仓库针对一加 sm8750 树的补充 markers，格式与上游 common/cve/<版本>/markers 相同：
+#   补丁|文件|类型|值 —— 仅当该 CVE 的所有补丁变体都打不上、也不是「已修复」时才查。
+# 一加这棵树的 net/unix/garbage.c 仍是旧版垃圾回收（scan_inflight 时代），
+# 没有新版 SCC 图相关函数，这几个 CVE 的受影响代码在这里根本不存在。
+# 注意：绝不能靠 fuzz「打上去」——实测 -F3 会把补丁硬塞到不相干的旧 GC 代码旁边。
+0013-CVE-2025-40214|net/unix/garbage.c|requires|unix_add_edge
+0039-CVE-2026-53361|net/unix/garbage.c|requires|__unix_gc
+0051-CVE-2026-80521|net/unix/garbage.c|requires|unix_del_edge
