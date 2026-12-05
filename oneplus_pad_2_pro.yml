@@ -1,0 +1,911 @@
+name: BakaSU_OnePlus_Pad2_Pro
+
+# ReSukiSU 已正式更名为 BakaSU：ReSukiSU/ReSukiSU 会 302 重定向到 Baka-SU/BakaSU。
+# 目标设备：一加平板 2 Pro（sun / sm8750 / android15 / 6.6）
+#
+# 2026-12 依据 Baka-SU/BakaSU 上游现状重写（logs_114206438127 报错后的修复）：
+#   1. ❌→✅ 旧版卡死在 sync-susfs 分支检查上：
+#      「❌ https://github.com/Baka-SU/BakaSU 上已没有 sync-susfs 分支」。
+#      PR#624（kernel: sync for latest susfs）最终**关闭未合并**，源分支 sync-susfs
+#      已被上游删除；SUSFS 支持改道于 2026-11-22 以
+#      "kernel, ksud, manager: sync with latest susfs" 系列提交直接合入 main。
+#   2. main 的 kernel/tools/susfs_compat.mk 已**不再**带无条件
+#      $(error Please wait susfs update.)，SUSFS 可以在 main 上编译。
+#   3. 旧 sync-susfs 的链接期 undefined symbol（context_struct_compute_av_fn）
+#      在 main 上不复现：SUSFS 路径编译 selinux_hide_susfs.c（纯 patch_text 钩子），
+#      不再引用 selinux_hide_auto.c 里的那两个函数指针。
+#   4. inline_hook_check.mk 会随上游增删钩子（现已含 ksu_handle_vfs_fstat）。
+#      本工作流不再硬编码钩子清单，而是运行时拉取上游 inline_hook_check.mk，
+#      解析 check_ksu_hook / check_ksu_hook_incompatible 条目逐一预检。
+#   5. AK3 打包仓库改为官方社区仓库 Kernel-SU/AnyKernel3（唯一分支 master）。
+#      注意其 anykernel.sh 有版本闸门：仅放行 5.1* / 6.1* / 6.6*——
+#      平板 2 Pro（6.6）匹配；Ace 6T（6.12）不匹配，故 ace6t 工作流不能跟着换。
+#      仓库内 blob 均为 LF（含 anykernel.sh / ak3-core.sh），无需行尾处理。
+#
+# BakaSU 的「编译期检查」依然全部在场：
+#   1. kernel/Kbuild 开头就 `test -e $(KSU_SRC)/../.git`，缺了直接 $(error)。
+#      → 绝对不能删 KernelSU/.git。
+#   2. 钩子方式是 kernel/Kconfig 里的三选一 choice：
+#      KSU_TRACEPOINT_HOOK（默认，GKI2）/ KSU_MANUAL_HOOK / KSU_SUSFS。
+#      kernel/Kbuild 按 ifdef 顺序判定（TRACEPOINT → MANUAL → SUSFS），
+#      同时为 y 时 SUSFS 会被静默忽略；都不为 y 时 $(error Unsupported hook method)。
+#      → 三个必须显式落定，不能只写想要的那个。
+#   3. KSU_VERSION = 30000 + `git rev-list --count HEAD` + 700。
+#   4. SUSFS 还要求源码树里存在 fs/susfs.c，否则 kernel/Kbuild 直接 $(error)。
+#   5. static_export_check.mk 仅在 CONFIG_KALLSYMS_ALL != y 时启用；
+#      android15-6.6 GKI defconfig 自带 CONFIG_KALLSYMS_ALL=y，正常不会触发。
+
+on:
+  workflow_dispatch:
+    inputs:
+      ksu_meta:
+        description: "📦 BakaSU 源码: 分支/自定义Tag/可选Commit（留空 = main）"
+        required: false
+        default: ""
+      susfs_meta:
+        description: "🔒 SUSFS 版本: 留空=最新 | 提交哈希或 HEAD~N=回滚（开关见 enable_susfs）"
+        required: false
+        default: ""
+      enable_susfs:
+        description: "🔒 启用 SUSFS（打 susfs4ksu 内核补丁；BakaSU main + 最新 susfs4ksu 已可编译）"
+        required: true
+        default: true
+        type: boolean
+      enable_bbrv3:
+        description: "🌐 启用 BBRv3 修补（打 android15-6.6 backport 补丁并设为默认拥塞控制）"
+        required: true
+        default: true
+        type: boolean
+      enable_sched_ext:
+        description: "⚙️ 合入 sched_ext"
+        required: true
+        default: true
+        type: boolean
+      create_release:
+        description: "📤 发布 GitHub Release"
+        required: true
+        default: true
+        type: boolean
+  schedule:
+    - cron: '0 22 * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bakasu-pad2pro-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
+      CCACHE_NOHASHDIR: "true"
+      CCACHE_HARDLINK: "true"
+      CCACHE_DIR: /home/runner/.ccache
+      CCACHE_MAXSIZE: 8G
+      # 避免 git 在 CI 里卡在凭据提示上（无应答器环境会以 128 直接失败）
+      GIT_TERMINAL_PROMPT: "0"
+
+      BAKASU_REPO: "https://github.com/Baka-SU/BakaSU"
+      BAKASU_RAW: "https://raw.githubusercontent.com/Baka-SU/BakaSU"
+      SUSFS4KSU_REPO: "https://gitlab.com/simonpunk/susfs4ksu.git"
+      BBR3_PATCH_BASE: "https://raw.githubusercontent.com/WildKernels/kernel_patches/main/common/bbrv3"
+      AK3_REPO: "https://github.com/Kernel-SU/AnyKernel3"
+      AK3_BRANCH: "master"
+
+      # 四个开关。schedule 触发时 workflow_dispatch 的 inputs 是空的，
+      # 用 github.event_name 兜底成「开」，保证每日构建行为与手动全开一致。
+      ENABLE_SUSFS: ${{ (github.event_name == 'schedule' || inputs.enable_susfs) && 'true' || 'false' }}
+      ENABLE_BBRV3: ${{ (github.event_name == 'schedule' || inputs.enable_bbrv3) && 'true' || 'false' }}
+      ENABLE_SCHED_EXT: ${{ (github.event_name == 'schedule' || inputs.enable_sched_ext) && 'true' || 'false' }}
+      CREATE_RELEASE: ${{ (github.event_name == 'schedule' || inputs.create_release) && 'true' || 'false' }}
+
+      # 自由格式输入统一转成环境变量，避免直接拼接进脚本产生注入风险
+      KSU_META: ${{ inputs.ksu_meta }}
+      SUSFS_META: ${{ inputs.susfs_meta }}
+
+      DEVICE_ID: "pad2pro"
+      DEVICE_NAME: "OnePlus Pad 2 Pro"
+      DEVICE_NAME_SAFE: "OnePlusPad2Pro"
+      DEVICE_CODENAME: "sun"
+      CPU: "sm8750"
+      KANDROID_VERSION: "android15"
+      KERNEL_VERSION: "6.6"
+      KERNEL_SUFFIX: "-Elaina-ExceSama"
+
+    steps:
+      - name: Maximize build space
+        uses: easimon/maximize-build-space@master
+        with:
+          root-reserve-mb: 8192
+          temp-reserve-mb: 2048
+          remove-dotnet: 'true'
+          remove-android: 'true'
+          remove-haskell: 'true'
+          remove-codeql: 'true'
+
+      - name: Configure Git
+        run: |
+          git config --global user.name "excellen114514"
+          git config --global user.email "xiuxianing@foxmail.com"
+          git config --global advice.detachedHead false
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            python3 git curl jq ccache zip libelf-dev build-essential flex bison libssl-dev \
+            libncurses-dev liblz4-tool zlib1g-dev libxml2-utils rsync unzip gawk dos2unix \
+            kmod libdw-dev elfutils bc cpio wget
+          sudo apt-get clean
+
+      - name: Install repo tool
+        run: |
+          curl -fL --proto '=https' --tlsv1.2 \
+            https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/repo"
+          chmod a+x "$HOME/repo"
+          sudo mv "$HOME/repo" /usr/local/bin/repo
+          repo version | head -1 || true
+
+      - name: Initialize repo and sync (OnePlus OSS sm8750)
+        run: |
+          set -euo pipefail
+          mkdir -p kernel_workspace
+          cd kernel_workspace
+
+          repo init -u https://github.com/OnePlusOSS/kernel_manifest.git \
+            -b refs/heads/oneplus/sm8750 -m oneplus_pad_2_pro.xml --depth=1
+          repo sync -c -j"$(nproc)" --no-tags --no-clone-bundle --force-sync
+
+          rm -f kernel_platform/common/android/abi_gki_protected_exports_* 2>/dev/null || true
+          rm -f kernel_platform/msm-kernel/android/abi_gki_protected_exports_* 2>/dev/null || true
+
+      - name: Restore ccache
+        uses: actions/cache@v6
+        with:
+          path: /home/runner/.ccache
+          key: ccache-${{ runner.os }}-pad2pro-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ runner.os }}-pad2pro-
+            ccache-${{ runner.os }}-
+
+      - name: Kernel version handling
+        run: |
+          set -euo pipefail
+          cd kernel_workspace/kernel_platform
+
+          TKERNEL_VERSION="$(awk '/^VERSION =/ {v=$3} /^PATCHLEVEL =/ {p=$3} /^SUBLEVEL =/ {s=$3} END {print v"."p"."s}' ./common/Makefile)"
+          echo "TKERNEL_VERSION=${TKERNEL_VERSION}" >> "$GITHUB_ENV"
+          echo "DATE=$(date +%F)" >> "$GITHUB_ENV"
+          echo "✅ 内核版本 ${TKERNEL_VERSION}"
+
+      - name: Resolve BakaSU ref
+        run: |
+          set -euo pipefail
+
+          # ksu_meta 格式: 分支/自定义Tag/可选Commit（分支名里不要带 /）
+          IFS='/' read -r KSU_BRANCH KSU_CUSTOM_TAG MANUAL_HASH <<< "${KSU_META}"
+          KSU_BRANCH="${KSU_BRANCH//[[:space:]]/}"
+          [ -z "${KSU_BRANCH}" ] && KSU_BRANCH="main"
+
+          # SUSFS 开关以 enable_susfs 为准；susfs_meta=-1 是旧写法，兼容成「禁用」
+          EFFECTIVE_SUSFS="${ENABLE_SUSFS}"
+          if [ "${SUSFS_META}" = "-1" ]; then
+            echo "⚠️ susfs_meta=-1 是旧写法；SUSFS 现在由 enable_susfs 开关控制，本次按「禁用」处理"
+            EFFECTIVE_SUSFS="false"
+          fi
+
+          # 防御性预检：一旦上游哪天在 susfs_compat.mk 里重新放无条件 $(error)
+          # （旧 main 曾用 $(error Please wait susfs update.) 硬阻断过），
+          # 在这里就失败，而不是等 3 小时后才在编译期炸。
+          if [ "${EFFECTIVE_SUSFS}" = "true" ]; then
+            mk="$(curl -fsSL --proto '=https' --tlsv1.2 --max-time 30 \
+              "${BAKASU_RAW}/${KSU_BRANCH}/kernel/tools/susfs_compat.mk" 2>/dev/null || true)"
+            if printf '%s\n' "$mk" | grep -qE '\$\(error[[:space:]]+Please wait susfs update'; then
+              echo "❌ BakaSU '${KSU_BRANCH}' 的 kernel/tools/susfs_compat.mk 被上游硬阻断，SUSFS 暂时编不了"
+              echo "   → 可用 susfs_meta 回滚 susfs4ksu，或把 enable_susfs 关掉"
+              exit 1
+            fi
+          fi
+
+          {
+            echo "KSU_BRANCH=${KSU_BRANCH}"
+            echo "KSU_CUSTOM_TAG=${KSU_CUSTOM_TAG:-}"
+            echo "MANUAL_HASH=${MANUAL_HASH:-}"
+            echo "EFFECTIVE_SUSFS=${EFFECTIVE_SUSFS}"
+          } >> "$GITHUB_ENV"
+
+          # SUSFS 关闭时先占好位，避免 Release 标题 / 摘要渲染成空字符串
+          if [ "${EFFECTIVE_SUSFS}" != "true" ]; then
+            {
+              echo "SUSVER=noSUSFS"
+              echo "SUSFS_BRANCH_NAME=none"
+              echo "SUSFS_COMMIT_SHA=none"
+              echo "SUSFS_SHORT_SHA=none"
+            } >> "$GITHUB_ENV"
+          fi
+
+          echo "✅ BakaSU ref: ${KSU_BRANCH}${MANUAL_HASH:+ @ ${MANUAL_HASH}}"
+          echo "   SUSFS=${EFFECTIVE_SUSFS}  BBRv3=${ENABLE_BBRV3}  sched_ext=${ENABLE_SCHED_EXT}"
+
+      - name: Install BakaSU
+        run: |
+          set -euo pipefail
+
+          cd kernel_workspace/kernel_platform
+
+          curl -fL --proto '=https' --tlsv1.2 -o /tmp/ksu_setup.sh \
+            "${BAKASU_RAW}/${KSU_BRANCH}/kernel/setup.sh"
+
+          # setup.sh 以当前目录为 GKI_ROOT：克隆 BakaSU、创建 common/drivers/kernelsu
+          # 软链，并把 kernelsu 写进 drivers/Makefile 与 drivers/Kconfig
+          bash /tmp/ksu_setup.sh "${KSU_BRANCH}"
+
+          [ -e ./common/drivers/kernelsu ] || { echo "❌ drivers/kernelsu 软链创建失败"; exit 1; }
+          grep -q "kernelsu" ./common/drivers/Makefile || { echo "❌ drivers/Makefile 未接入 BakaSU"; exit 1; }
+          grep -q "drivers/kernelsu/Kconfig" ./common/drivers/Kconfig || { echo "❌ drivers/Kconfig 未接入 BakaSU"; exit 1; }
+
+          cd ./KernelSU
+
+          # BakaSU kernel/Kbuild 开头就检查 $(KSU_SRC)/../.git，缺了会直接 $(error)
+          if [ ! -d .git ]; then
+            echo "❌ KernelSU/.git 缺失：BakaSU kernel/Kbuild 会直接 \$(error) 中断"
+            echo "   → 不要对 KernelSU 目录做 rm -rf .git / 打包拷贝等操作"
+            exit 1
+          fi
+          [ -f kernel/Kbuild ] || { echo "❌ 未找到 kernel/Kbuild，BakaSU 源码结构异常"; exit 1; }
+
+          if [ -n "${MANUAL_HASH:-}" ]; then
+            git fetch origin "$KSU_BRANCH" --depth=100
+            git checkout "$MANUAL_HASH"
+          else
+            ACTUAL_REF="$(git rev-parse --abbrev-ref HEAD)"
+            if [ "$ACTUAL_REF" != "$KSU_BRANCH" ]; then
+              # setup.sh 里的 `git checkout "$1"` 失败会被 `|| echo` 吞掉，这里必须自己把关
+              echo "❌ 期望分支 ${KSU_BRANCH}，实际停在 ${ACTUAL_REF}"
+              echo "   → setup.sh 的 checkout 失败被静默吞掉了，请检查 ksu_meta 的分支名"
+              exit 1
+            fi
+          fi
+
+          # kernel/Kbuild 用 `git rev-list --count HEAD` 算版本号、`git describe` 取 tag，
+          # 浅克隆会算错，所以先补全历史
+          if [ -f .git/shallow ]; then
+            echo "ℹ️ 检测到浅克隆，执行 unshallow 以便 kernel/Kbuild 正确计算 KSU_VERSION"
+            git fetch --unshallow --tags || true
+          fi
+
+          KSU_TAG_NAME="$(git describe --abbrev=0 --tags 2>/dev/null || echo unknown)"
+          KSU_COMMIT_SHA="$(git rev-parse HEAD)"
+          KSU_SHORT_SHA="$(git rev-parse --short=8 HEAD)"
+          # BakaSU kernel/Kbuild: KSU_VERSION := 30000 + KSU_LOCAL_VERSION + 700
+          KSU_VERSION=$(( $(git rev-list --count HEAD) + 30700 ))
+
+          # 编译前最后一道 SUSFS 闸门：确认所选 ref 的 susfs_compat.mk 没有硬阻断
+          if [ "${EFFECTIVE_SUSFS}" = "true" ]; then
+            SUSFS_COMPAT="kernel/tools/susfs_compat.mk"
+            if [ -f "$SUSFS_COMPAT" ] && grep -qE '\$\(error[[:space:]]+Please wait susfs update' "$SUSFS_COMPAT"; then
+              echo "❌ BakaSU ref '${KSU_BRANCH}' 上 SUSFS 被上游硬阻断："
+              echo '   kernel/tools/susfs_compat.mk 末尾带无条件  $(error Please wait susfs update.)'
+              echo "   解决：把 enable_susfs 关掉，或等上游解除阻断后重跑。"
+              exit 1
+            fi
+          fi
+
+          {
+            echo "KSU_TAG_NAME=${KSU_TAG_NAME}"
+            echo "KSU_COMMIT_SHA=${KSU_COMMIT_SHA}"
+            echo "KSU_SHORT_SHA=${KSU_SHORT_SHA}"
+            echo "KSUVER=${KSU_VERSION}"
+          } >> "$GITHUB_ENV"
+
+          echo "✅ BakaSU ${KSU_BRANCH} @ ${KSU_SHORT_SHA} (${KSU_TAG_NAME}) -> ${KSU_VERSION}"
+
+      - name: Apply SUSFS patches
+        if: env.EFFECTIVE_SUSFS == 'true'
+        run: |
+          set -euo pipefail
+
+          cd kernel_workspace
+
+          SUSFS_BRANCH="gki-${KANDROID_VERSION}-${KERNEL_VERSION}"
+          git clone --depth=1 -b "$SUSFS_BRANCH" "${SUSFS4KSU_REPO}" susfs4ksu
+
+          cd susfs4ksu
+          if [ -n "${SUSFS_META}" ]; then
+            if [[ "$SUSFS_META" =~ ^[0-9]+$ ]]; then
+              git fetch --depth=50 origin "$SUSFS_BRANCH"
+              git checkout "HEAD~${SUSFS_META}"
+            else
+              git fetch --depth=50 origin "$SUSFS_META" 2>/dev/null || true
+              git checkout "$SUSFS_META"
+            fi
+          fi
+
+          SUSFS_COMMIT_SHA="$(git rev-parse HEAD)"
+          SUSFS_SHORT_SHA="$(git rev-parse --short=12 HEAD)"
+          SUSFS_PATCH="50_add_susfs_in_gki-${KANDROID_VERSION}-${KERNEL_VERSION}.patch"
+
+          SUSVER="$(grep -RhoE 'SUSFS_VERSION[[:space:]]*["= ]+[vV]?[0-9]+\.[0-9]+\.[0-9]+[+A-Za-z0-9._-]*' . 2>/dev/null \
+            | head -n1 | grep -oE '[vV]?[0-9]+\.[0-9]+\.[0-9]+[+A-Za-z0-9._-]*' || true)"
+          [ -n "$SUSVER" ] || SUSVER="unknown-${SUSFS_SHORT_SHA}"
+
+          {
+            echo "SUSFS_BRANCH_NAME=${SUSFS_BRANCH}"
+            echo "SUSFS_PATCH=${SUSFS_PATCH}"
+            echo "SUSFS_COMMIT_SHA=${SUSFS_COMMIT_SHA}"
+            echo "SUSFS_SHORT_SHA=${SUSFS_SHORT_SHA}"
+            echo "SUSVER=${SUSVER}"
+          } >> "$GITHUB_ENV"
+
+          cd ..
+
+          [ -f "./susfs4ksu/kernel_patches/${SUSFS_PATCH}" ] || { echo "❌ 找不到 ${SUSFS_PATCH}"; exit 1; }
+
+          cp "./susfs4ksu/kernel_patches/${SUSFS_PATCH}" ./kernel_platform/common/
+          cp ./susfs4ksu/kernel_patches/fs/* ./kernel_platform/common/fs/
+          cp ./susfs4ksu/kernel_patches/include/linux/* ./kernel_platform/common/include/linux/
+
+          cd kernel_platform/common
+
+          # 先 dry-run，再真正应用，避免 patch 半途失败留下脏树
+          if patch -p1 --dry-run -F 3 < "$SUSFS_PATCH" >/dev/null 2>&1; then
+            patch -p1 -F 3 < "$SUSFS_PATCH"
+            echo "✅ SUSFS 补丁应用成功"
+          elif patch -p1 -R --dry-run -F 3 < "$SUSFS_PATCH" >/dev/null 2>&1; then
+            echo "✅ SUSFS 补丁已应用，跳过"
+          else
+            echo "❌ SUSFS 补丁无法应用"
+            exit 1
+          fi
+
+          # ---- BakaSU inline_hook_check 预检（动态版）----
+          # 上游 kernel/tools/inline_hook_check.mk 在编译期逐个 grep 内联钩子，
+          # 缺任何一个直接 $(error)（要等约 3 小时才炸）。钩子清单会随上游演进
+          # （2026-12 已含 ksu_handle_vfs_fstat），所以直接解析上游 mk 拿清单，
+          # 解析失败再退回内置兜底清单。
+          HOOKMK=/tmp/inline_hook_check.mk
+          curl -fsSL --proto '=https' --tlsv1.2 --max-time 30 \
+            "${BAKASU_RAW}/${KSU_BRANCH}/kernel/tools/inline_hook_check.mk" -o "$HOOKMK" || true
+
+          : > /tmp/ksu_hooks_required.txt
+          : > /tmp/ksu_hooks_incompatible.txt
+          if [ -s "$HOOKMK" ]; then
+            sed -n 's/^.*call check_ksu_hook,\([^,]*\),\$(srctree)\/\([^)]*\)).*/\1 \2/p' "$HOOKMK" > /tmp/ksu_hooks_required.txt
+            sed -n 's/^.*call check_ksu_hook_incompatible,\([^,]*\),\$(srctree)\/\([^)]*\)).*/\1 \2/p' "$HOOKMK" > /tmp/ksu_hooks_incompatible.txt
+          fi
+
+          MISSING=""
+          if [ -s /tmp/ksu_hooks_required.txt ]; then
+            REQ_COUNT="$(wc -l < /tmp/ksu_hooks_required.txt)"
+            echo "🔎 从上游 inline_hook_check.mk 解析出 ${REQ_COUNT} 个必需钩子"
+            while read -r hook file; do
+              [ -n "$hook" ] || continue
+              grep -q "$hook" "$file" || MISSING="${MISSING} ${hook}(${file})"
+            done < /tmp/ksu_hooks_required.txt
+          else
+            # 兜底清单（与 2026-12 的 inline_hook_check.mk 一致）
+            echo "⚠️ 无法从上游解析钩子清单，改用内置兜底清单"
+            for pair in \
+              "ksu_handle_setresuid kernel/sys.c" \
+              "ksu_handle_execveat fs/exec.c" \
+              "ksu_handle_faccessat fs/open.c" \
+              "ksu_handle_sys_read fs/read_write.c" \
+              "ksu_handle_stat fs/stat.c" \
+              "ksu_handle_vfs_fstat fs/stat.c" \
+              "ksu_handle_sys_reboot kernel/reboot.c" \
+              "ksu_handle_input_handle_event drivers/input/input.c"; do
+              set -- $pair
+              grep -q "$1" "$2" || MISSING="${MISSING} $1($2)"
+            done
+          fi
+
+          # BakaSU kernel/Kbuild：SUSFS 路径还要求源码树里有 fs/susfs.c，
+          # SUSFS_VERSION 从 include/linux/susfs.h 读取
+          [ -f fs/susfs.c ] || MISSING="${MISSING} fs/susfs.c"
+          [ -f include/linux/susfs.h ] || MISSING="${MISSING} include/linux/susfs.h"
+
+          # 反过来，BakaSU 也会把「旧版钩子」当错误：check_ksu_hook_incompatible
+          # 命中就直接 $(error)，所以这些名字必须不存在。
+          # 注意不能写成 `grep ... && OBSOLETE=...` 简写：set -e 下，钩子不存在
+          # （正常情况）会让循环以非零状态收尾，把整个步骤误杀。
+          OBSOLETE=""
+          if [ -s /tmp/ksu_hooks_incompatible.txt ]; then
+            while read -r hook file; do
+              [ -n "$hook" ] || continue
+              if grep -qw "$hook" "$file" 2>/dev/null; then
+                OBSOLETE="${OBSOLETE} ${hook}(${file})"
+              fi
+            done < /tmp/ksu_hooks_incompatible.txt
+          else
+            for h in ksu_vfs_read_hook ksu_input_hook ksu_execveat_hook ksu_init_rc_hook; do
+              if grep -qw "$h" fs/read_write.c drivers/input/input.c fs/exec.c fs/stat.c 2>/dev/null; then
+                OBSOLETE="${OBSOLETE} $h"
+              fi
+            done
+          fi
+
+          if [ -n "$MISSING" ]; then
+            echo "❌ SUSFS 内联钩子不完整，BakaSU 会在编译期 \$(error)："
+            echo "   缺失:${MISSING}"
+            echo "   → susfs4ksu ${SUSFS_BRANCH} 这个版本太旧。用 susfs_meta 换一个更新的提交，"
+            echo "     或清空 susfs_meta 取最新。"
+            exit 1
+          fi
+          if [ -n "$OBSOLETE" ]; then
+            echo "❌ 内核里残留 BakaSU 认定的旧版（不兼容）钩子："
+            echo "   命中:${OBSOLETE}"
+            echo "   → inline_hook_check.mk 的 check_ksu_hook_incompatible 会直接 \$(error)。"
+            echo "     请改用较新的 susfs4ksu 提交（susfs_meta 留空取最新）。"
+            exit 1
+          fi
+          echo "✅ SUSFS 内联钩子齐全，且无 BakaSU 认定的旧版钩子（inline_hook_check 应该能过）"
+
+          echo "✅ SUSFS ${SUSVER} (${SUSFS_BRANCH}) @ ${SUSFS_COMMIT_SHA}"
+
+      - name: Apply zram (lz4k / lz4kd) patches
+        run: |
+          set -euo pipefail
+
+          cd kernel_workspace
+          [ -d "SukiSU_patch" ] || git clone --depth=1 https://github.com/ShirkNeko/SukiSU_patch.git
+
+          cd kernel_platform/common
+
+          for src in include/linux lib crypto; do
+            [ -d "../../SukiSU_patch/other/zram/lz4k/$src" ] && \
+              cp -r "../../SukiSU_patch/other/zram/lz4k/$src/." "./$src/"
+          done
+          [ -d "../../SukiSU_patch/other/zram/lz4k_oplus" ] && \
+            cp -r ../../SukiSU_patch/other/zram/lz4k_oplus ./lib/
+
+          LZ4KD_PATCH="../../SukiSU_patch/other/zram/zram_patch/${KERNEL_VERSION}/lz4kd.patch"
+          if [ -f "$LZ4KD_PATCH" ]; then
+            if patch -p1 --dry-run -F 3 < "$LZ4KD_PATCH" >/dev/null 2>&1; then
+              patch -p1 -F 3 < "$LZ4KD_PATCH"
+              echo "✅ lz4kd 补丁应用成功"
+            else
+              echo "⚠️ lz4kd 补丁未应用（可能不适用于当前内核）"
+            fi
+          else
+            echo "⚠️ 未找到 $LZ4KD_PATCH"
+          fi
+
+      - name: Apply BBRv3 patch
+        if: env.ENABLE_BBRV3 == 'true'
+        run: |
+          set -euo pipefail
+
+          cd kernel_workspace/kernel_platform/common
+
+          BBR3_FILE="0001-net-tcp-backport-BBRv3-to-${KANDROID_VERSION}-${KERNEL_VERSION}.patch"
+          curl -fL --proto '=https' --tlsv1.2 -o "/tmp/${BBR3_FILE}" "${BBR3_PATCH_BASE}/${BBR3_FILE}"
+
+          if patch -p1 --dry-run -F 3 < "/tmp/${BBR3_FILE}" >/dev/null 2>&1; then
+            patch -p1 -F 3 < "/tmp/${BBR3_FILE}"
+            echo "✅ BBRv3 补丁应用成功"
+          elif patch -p1 -R --dry-run -F 3 < "/tmp/${BBR3_FILE}" >/dev/null 2>&1; then
+            echo "✅ BBRv3 补丁已应用，跳过"
+          else
+            echo "❌ BBRv3 补丁无法应用到 ${KANDROID_VERSION}-${KERNEL_VERSION} 基线"
+            echo "   补丁: ${BBR3_PATCH_BASE}/${BBR3_FILE}"
+            echo "   ---- dry-run 详情 ----"
+            patch -p1 --dry-run -F 3 < "/tmp/${BBR3_FILE}" || true
+            exit 1
+          fi
+
+          # BBRv3 用到 proc_dou8vec_minmax()（5.13 才有）。6.6 ACK 自带，缺失时才补 sysctl 支持。
+          if ! grep -qF 'proc_dou8vec_minmax' ./include/linux/sysctl.h; then
+            echo "ℹ️ 内核头文件缺少 proc_dou8vec_minmax()，补 sysctl 支持补丁"
+            for p in sysctl_add_proc_dou8vec_minmax.patch sysctl_fix_data-races_in_proc_dou8vec_minmax.patch; do
+              curl -fL --proto '=https' --tlsv1.2 -o "/tmp/$p" "${BBR3_PATCH_BASE}/$p"
+              patch -p1 -F 3 < "/tmp/$p"
+            done
+          else
+            echo "ℹ️ 内核已自带 proc_dou8vec_minmax()，跳过 sysctl 辅助补丁"
+          fi
+
+          [ -f ./net/ipv4/tcp_bbr3.c ] || { echo "❌ 补丁后仍缺少 net/ipv4/tcp_bbr3.c"; exit 1; }
+          grep -q 'config TCP_CONG_BBR3' ./net/ipv4/Kconfig || { echo "❌ 补丁后 net/ipv4/Kconfig 仍无 TCP_CONG_BBR3"; exit 1; }
+          grep -q 'config DEFAULT_BBR3' ./net/ipv4/Kconfig || { echo "❌ 补丁后 net/ipv4/Kconfig 仍无 DEFAULT_BBR3"; exit 1; }
+
+          echo "BBR3_PATCH=${BBR3_FILE}" >> "$GITHUB_ENV"
+          echo "✅ BBRv3 已就绪（${BBR3_FILE}）"
+
+      - name: Apply HMBird GKI patch
+        run: |
+          set -euo pipefail
+
+          cd kernel_workspace/kernel_platform/common/drivers
+          cat << 'EOF' > hmbird_patch.c
+          #include <linux/init.h>
+          #include <linux/module.h>
+          #include <linux/of.h>
+          #include <linux/slab.h>
+          #include <linux/string.h>
+
+          static int __init hmbird_patch_init(void)
+          {
+              struct device_node *ver_np;
+              const char *type;
+              int ret;
+
+              ver_np = of_find_node_by_path("/soc/oplus,hmbird/version_type");
+              if (!ver_np) {
+                   pr_info("hmbird_patch: version_type node not found\n");
+                   return 0;
+              }
+
+              ret = of_property_read_string(ver_np, "type", &type);
+              if (ret) {
+                   pr_info("hmbird_patch: type property not found\n");
+                   of_node_put(ver_np);
+                   return 0;
+              }
+
+              if (strcmp(type, "HMBIRD_OGKI")) {
+                   of_node_put(ver_np);
+                   return 0;
+              }
+
+              struct property *prop = of_find_property(ver_np, "type", NULL);
+              if (prop) {
+                   struct property *new_prop = kmalloc(sizeof(*prop), GFP_KERNEL);
+                   if (!new_prop) {
+                        pr_info("hmbird_patch: kmalloc for new_prop failed\n");
+                        of_node_put(ver_np);
+                        return 0;
+              }
+              memcpy(new_prop, prop, sizeof(*prop));
+              new_prop->value = kmalloc(strlen("HMBIRD_GKI") + 1, GFP_KERNEL);
+              if (!new_prop->value) {
+                   pr_info("hmbird_patch: kmalloc for new_prop->value failed\n");
+                   kfree(new_prop);
+                   of_node_put(ver_np);
+                   return 0;
+             }
+             strcpy(new_prop->value, "HMBIRD_GKI");
+             new_prop->length = strlen("HMBIRD_GKI") + 1;
+
+             if (of_remove_property(ver_np, prop) != 0) {
+                  pr_info("hmbird_patch: of_remove_property failed\n");
+                  return 0;
+             }
+             if (of_add_property(ver_np, new_prop) !=0) {
+                  pr_info("hmbird_patch: of_add_property failed\n");
+                  return 0;
+             }
+             pr_info("hmbird_patch: success from HMBIRD_OGKI to HMBIRD_GKI\n");
+          }
+          else {
+              pr_info("hmbird_patch: type property structure not found\n");
+          }
+          of_node_put(ver_np);
+          return 0;
+          }
+          early_initcall(hmbird_patch_init);
+          MODULE_LICENSE("GPL");
+          MODULE_AUTHOR("reigadegr");
+          MODULE_DESCRIPTION("Forcefully convert HMBIRD_OGKI to HMBIRD_GKI.");
+          EOF
+
+          if ! grep -q "hmbird_patch.o" Makefile; then
+            echo "obj-y += hmbird_patch.o" >> Makefile
+          fi
+
+      - name: Add sched_ext
+        if: env.ENABLE_SCHED_EXT == 'true'
+        run: |
+          set -euo pipefail
+
+          cd kernel_workspace/kernel_platform
+          git clone --depth=1 https://github.com/HanKuCha/sched_ext.git
+          cp -r ./sched_ext/* ./common/kernel/sched
+          rm -rf ./sched_ext/.git
+          echo "✅ sched_ext 已合入"
+
+      - name: Configure kernel (defconfig)
+        run: |
+          set -euo pipefail
+
+          cd kernel_workspace/kernel_platform
+          CONFIG=./common/arch/arm64/configs/gki_defconfig
+
+          force_config() {
+            local entry="$1" key="${1%%=*}"
+            sed -i "/^${key}=/d" "$CONFIG" 2>/dev/null || true
+            echo "$entry" >> "$CONFIG"
+          }
+
+          append_config() {
+            local entry="$1" key="${1%%=*}"
+            grep -qE "^${key}=" "$CONFIG" 2>/dev/null || echo "$entry" >> "$CONFIG"
+          }
+
+          echo "# === BakaSU ===" >> "$CONFIG"
+          append_config "CONFIG_KSU=y"
+          append_config "CONFIG_KSU_MULTI_MANAGER_SUPPORT=y"
+
+          # BakaSU kernel/Kbuild 支持的占位符：%TAG_NAME% %COMMIT_SHA% %REPO_NAME% %BRANCH_NAME% %KSU_VERSION%
+          if [ -n "${KSU_CUSTOM_TAG:-}" ]; then
+            KSU_NAME_FORMAT="%TAG_NAME%-${KSU_CUSTOM_TAG}@%BRANCH_NAME%[%COMMIT_SHA%]"
+          else
+            KSU_NAME_FORMAT="%TAG_NAME%@%BRANCH_NAME%[%COMMIT_SHA%]"
+          fi
+          force_config "CONFIG_KSU_FULL_NAME_FORMAT=\"${KSU_NAME_FORMAT}\""
+
+          # 钩子方式是 kernel/Kconfig 里的三选一 choice。
+          # BakaSU kernel/Kbuild 的判定顺序是 ifdef KSU_TRACEPOINT_HOOK → else ifdef
+          # KSU_MANUAL_HOOK → else ifdef KSU_SUSFS：
+          #   · 同时为 y  → SUSFS 被静默忽略（走 tracepoint）
+          #   · 都不为 y  → $(error Unsupported hook method)
+          # 所以三个必须都显式落定，不能只写想要的那个。
+          force_config "CONFIG_KSU_MANUAL_HOOK=n"
+          if [ "${EFFECTIVE_SUSFS}" = "true" ]; then
+            force_config "CONFIG_KSU_TRACEPOINT_HOOK=n"
+            force_config "CONFIG_KSU_SUSFS=y"
+          else
+            force_config "CONFIG_KSU_TRACEPOINT_HOOK=y"
+            force_config "CONFIG_KSU_SUSFS=n"
+          fi
+
+          if [ "${EFFECTIVE_SUSFS}" = "true" ]; then
+            echo "# === SUSFS ===" >> "$CONFIG"
+            append_config "CONFIG_KSU_SUSFS_SUS_PATH=y"
+            append_config "CONFIG_KSU_SUSFS_SUS_MAP=y"
+            append_config "CONFIG_KSU_SUSFS_SUS_MOUNT=y"
+            append_config "CONFIG_KSU_SUSFS_SUS_KSTAT=y"
+            append_config "CONFIG_KSU_SUSFS_SPOOF_UNAME=y"
+            append_config "CONFIG_KSU_SUSFS_ENABLE_LOG=y"
+            append_config "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y"
+            append_config "CONFIG_KSU_SUSFS_OPEN_REDIRECT=y"
+            append_config "CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y"
+            # BakaSU 里这项默认 y，但 GKI 上开启会因符号裁剪导致 unresolved symbol，必须保持关闭
+            force_config "CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=n"
+          fi
+
+          echo "# === zram (lz4k / lz4kd) ===" >> "$CONFIG"
+          append_config "CONFIG_CRYPTO_LZ4HC=y"
+          append_config "CONFIG_CRYPTO_LZ4K=y"
+          append_config "CONFIG_CRYPTO_LZ4KD=y"
+          append_config "CONFIG_CRYPTO_842=y"
+
+          echo "# === Network (TCP 拥塞控制) ===" >> "$CONFIG"
+          append_config "CONFIG_TCP_CONG_ADVANCED=y"
+          append_config "CONFIG_NET_SCH_FQ=y"
+          append_config "CONFIG_TCP_CONG_BBR=y"
+
+          if [ "${ENABLE_BBRV3}" = "true" ]; then
+            append_config "CONFIG_TCP_CONG_BBR3=y"
+            # CONFIG_DEFAULT_TCP_CONG 是由 choice 派生出来的字符串：只写字符串会被
+            # kconfig 按 choice 的实际结果覆盖，所以必须把 DEFAULT_BBR3 一起选上。
+            # （CUBIC 关掉后若不同时选 DEFAULT_BBR3，choice 会先落到可见的 DEFAULT_BBR）
+            force_config "CONFIG_DEFAULT_BBR3=y"
+            force_config "CONFIG_DEFAULT_TCP_CONG=\"bbr3\""
+          else
+            force_config "CONFIG_DEFAULT_TCP_CONG=\"bbr\""
+          fi
+
+          force_config "CONFIG_TCP_CONG_CUBIC=n"
+          force_config "CONFIG_TCP_CONG_WESTWOOD=n"
+          force_config "CONFIG_TCP_CONG_HTCP=n"
+          force_config "CONFIG_TCP_CONG_BIC=n"
+
+          echo "# === Kernel identity ===" >> "$CONFIG"
+          force_config "CONFIG_LOCALVERSION=\"${KERNEL_SUFFIX}\""
+          force_config "CONFIG_LOCALVERSION_AUTO=n"
+
+          # 防止 setlocalversion 在 git 树 dirty 时追加 '+'，导致内核版本变成 6.6.57-Elaina-ExceSama+
+          if [ -f ./common/scripts/setlocalversion ]; then
+            sed -i 's/echo "+"/:/g; s/echo +/:/g' ./common/scripts/setlocalversion || true
+          fi
+
+          # 移除 check_defconfig 避免 defconfig 一致性检查失败
+          sed -i 's/check_defconfig//' ./common/build.config.gki || true
+
+      - name: Verify important config entries
+        run: |
+          set -euo pipefail
+
+          cd kernel_workspace/kernel_platform
+          CONFIG_FILE="./common/arch/arm64/configs/gki_defconfig"
+
+          echo "🔎 关键 defconfig 条目:"
+          grep -nE 'CONFIG_KSU=|CONFIG_KSU_MULTI_MANAGER_SUPPORT=|CONFIG_KSU_TRACEPOINT_HOOK=|CONFIG_KSU_MANUAL_HOOK=|CONFIG_KSU_SUSFS=|CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=|CONFIG_TCP_CONG_BBR=|CONFIG_TCP_CONG_BBR3=|CONFIG_DEFAULT_BBR3=|CONFIG_DEFAULT_TCP_CONG=|CONFIG_KSU_FULL_NAME_FORMAT=' "$CONFIG_FILE" || true
+
+          grep -q '^CONFIG_KSU=y' "$CONFIG_FILE" || { echo "❌ CONFIG_KSU=y 缺失"; exit 1; }
+          grep -q '^CONFIG_KSU_MULTI_MANAGER_SUPPORT=y' "$CONFIG_FILE" || { echo "❌ CONFIG_KSU_MULTI_MANAGER_SUPPORT=y 缺失"; exit 1; }
+
+          # 钩子方式必须恰好落定一个，否则 BakaSU kernel/Kbuild 会静默走错分支或直接 $(error)
+          if [ "$(grep -cE '^CONFIG_KSU_(TRACEPOINT_HOOK|MANUAL_HOOK|SUSFS)=y' "$CONFIG_FILE")" != "1" ]; then
+            echo "❌ 钩子方式（TRACEPOINT_HOOK / MANUAL_HOOK / SUSFS）必须恰好有一个为 y"
+            grep -nE '^CONFIG_KSU_(TRACEPOINT_HOOK|MANUAL_HOOK|SUSFS)=' "$CONFIG_FILE" || true
+            exit 1
+          fi
+
+          if [ "${EFFECTIVE_SUSFS}" = "true" ]; then
+            grep -q '^CONFIG_KSU_SUSFS=y' "$CONFIG_FILE" || { echo "❌ CONFIG_KSU_SUSFS=y 缺失"; exit 1; }
+          else
+            grep -q '^CONFIG_KSU_TRACEPOINT_HOOK=y' "$CONFIG_FILE" || { echo "❌ CONFIG_KSU_TRACEPOINT_HOOK=y 缺失"; exit 1; }
+          fi
+
+          if grep -q '^CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y' "$CONFIG_FILE"; then
+            echo "❌ CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS 在 GKI 上会 unresolved symbol，必须为 n"
+            exit 1
+          fi
+
+          if [ "${ENABLE_BBRV3}" = "true" ]; then
+            grep -q '^CONFIG_TCP_CONG_BBR3=y' "$CONFIG_FILE" || { echo "❌ CONFIG_TCP_CONG_BBR3=y 缺失"; exit 1; }
+            grep -q '^CONFIG_DEFAULT_BBR3=y' "$CONFIG_FILE" || { echo "❌ CONFIG_DEFAULT_BBR3=y 缺失（DEFAULT_TCP_CONG 会被 choice 覆盖回 bbr）"; exit 1; }
+          fi
+
+      - name: Commit modifications to clean tree
+        run: |
+          set -euo pipefail
+
+          cd kernel_workspace/kernel_platform
+          git add -A
+          git commit -m "Apply BakaSU, SUSFS, BBRv3 and config changes" || true
+
+          cd common
+          git add -A
+          git commit -m "Apply BakaSU, SUSFS, BBRv3 and config changes" || true
+
+      - name: Build kernel
+        run: |
+          set -euo pipefail
+
+          cd kernel_workspace/kernel_platform
+
+          export KBUILD_BUILD_TIMESTAMP="$(TZ='UTC' date +'%a %b %d %T %Z %Y')"
+          export KBUILD_BUILD_VERSION=1
+          # 不要再 export LOCALVERSION：setlocalversion 会同时拼接
+          # ${config_localversion} 与 ${LOCALVERSION}，而 defconfig 里已经写了
+          # CONFIG_LOCALVERSION="${KERNEL_SUFFIX}"，两者同时存在会让后缀重复两遍
+          export PATH="$PWD/prebuilts/clang/host/linux-x86/clang-r510928/bin:$PATH"
+          export PATH="/usr/lib/ccache:$PATH"
+
+          cd common
+          make -j"$(nproc --all)" LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC=clang \
+            RUSTC=../../prebuilts/rust/linux-x86/1.73.0b/bin/rustc \
+            PAHOLE=../../prebuilts/kernel-build-tools/linux-x86/bin/pahole \
+            LD=ld.lld HOSTLD=ld.lld O=out KCFLAGS+=-O2 KCFLAGS_PERF+=-O3 \
+            gki_defconfig all
+
+          echo "🏷️ 内核版本字符串:"
+          cat out/include/config/kernel.release 2>/dev/null || true
+
+          # 编译用的是 defconfig + kconfig 归一化后的结果，这里核对真正生效的配置，
+          # 避免出现「defconfig 写了但 kconfig 把它丢掉」的静默偏差
+          echo "🔎 实际生效配置 (out/.config):"
+          grep -E '^CONFIG_(KSU=|KSU_MULTI_MANAGER_SUPPORT=|KSU_TRACEPOINT_HOOK=|KSU_MANUAL_HOOK=|KSU_SUSFS=|KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=|TCP_CONG_BBR=|TCP_CONG_BBR3=|DEFAULT_BBR3=|DEFAULT_TCP_CONG=)' out/.config || true
+
+          if [ "${EFFECTIVE_SUSFS}" = "true" ]; then
+            grep -q '^CONFIG_KSU_SUSFS=y' out/.config || { echo "❌ 实际构建配置里 SUSFS 未生效"; exit 1; }
+          fi
+          if [ "${ENABLE_BBRV3}" = "true" ]; then
+            grep -q '^CONFIG_TCP_CONG_BBR3=y' out/.config || { echo "❌ 实际构建配置里 BBRv3 未生效"; exit 1; }
+            grep -q '^CONFIG_DEFAULT_TCP_CONG="bbr3"' out/.config || { echo "❌ 默认拥塞控制不是 bbr3"; exit 1; }
+          fi
+
+      - name: Prepare AnyKernel3
+        run: |
+          set -euo pipefail
+
+          IMAGE="kernel_workspace/kernel_platform/common/out/arch/arm64/boot/Image"
+          [ -f "$IMAGE" ] || { echo "❌ 找不到内核 Image"; exit 1; }
+
+          # 官方社区仓库 Kernel-SU/AnyKernel3（唯一分支 master）
+          rm -rf ./AnyKernel3
+          git clone --depth=1 -b "${AK3_BRANCH}" "${AK3_REPO}" ./AnyKernel3
+
+          [ -f ./AnyKernel3/anykernel.sh ] || { echo "❌ AnyKernel3 获取失败：缺少 anykernel.sh"; exit 1; }
+
+          # 该仓库的 anykernel.sh 有内核版本闸门：仅放行 5.1* / 6.1* / 6.6*
+          # （平板 2 Pro 的 6.6 匹配；Ace 6T 的 6.12 不匹配，那边维持旧仓库）
+          grep -q '6\.6\*)' ./AnyKernel3/anykernel.sh || {
+            echo "❌ Kernel-SU/AnyKernel3 的版本闸门不含 6.6，无法用于本设备"
+            exit 1
+          }
+
+          # 内核显示名对齐本工作流的后缀
+          sed -i "s/^kernel\.string=.*/kernel.string=OnePlus Pad 2 Pro BakaSU Kernel ${KERNEL_SUFFIX}/" ./AnyKernel3/anykernel.sh
+          grep -n "^kernel\.string=" ./AnyKernel3/anykernel.sh || true
+
+          rm -rf ./AnyKernel3/.git
+          cp "$IMAGE" ./AnyKernel3/Image
+          ls -la ./AnyKernel3 | head -20
+
+          echo "IMAGE_SHA256=$(sha256sum ./AnyKernel3/Image | awk '{print $1}')" >> "$GITHUB_ENV"
+
+      - name: Zip AnyKernel3
+        run: |
+          set -euo pipefail
+
+          if [ "${EFFECTIVE_SUSFS}" = "true" ]; then
+            SUSFS_ZIP_PART="SUSFS-${SUSVER:-unknown}"
+          else
+            SUSFS_ZIP_PART="noSUSFS"
+          fi
+
+          if [ "${ENABLE_BBRV3}" = "true" ]; then
+            NET_ZIP_PART="BBRv3"
+          else
+            NET_ZIP_PART="BBRv1"
+          fi
+
+          ZIP_NAME="AK3_BakaSU_${KSUVER}_${SUSFS_ZIP_PART}_${NET_ZIP_PART}_${DEVICE_NAME_SAFE}_${TKERNEL_VERSION}.zip"
+          echo "📦 打包: $ZIP_NAME"
+
+          cd AnyKernel3
+          zip -r9 "${GITHUB_WORKSPACE}/${ZIP_NAME}" . -x "*.git*" -x "*.zip"
+          cd ..
+
+          {
+            echo "ZIP_NAME=${ZIP_NAME}"
+            echo "ZIP_SIZE=$(du -h "${GITHUB_WORKSPACE}/${ZIP_NAME}" | awk '{print $1}')"
+            echo "ZIP_SHA256=$(sha256sum "${GITHUB_WORKSPACE}/${ZIP_NAME}" | awk '{print $1}')"
+          } >> "$GITHUB_ENV"
+
+          unzip -l "${GITHUB_WORKSPACE}/${ZIP_NAME}" | grep -E "(Image|anykernel\.sh)" || true
+
+      - name: Upload AnyKernel3 as artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.DEVICE_NAME_SAFE }}_BakaSU_${{ env.KSUVER }}_${{ env.TKERNEL_VERSION }}
+          path: ${{ env.ZIP_NAME }}
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Create Release
+        if: env.CREATE_RELEASE == 'true'
+        uses: softprops/action-gh-release@v3
+        with:
+          name: Release ${{ env.DATE }} — BakaSU ${{ env.KSUVER }} — SUSFS ${{ env.SUSVER }}
+          body: |
+            ## 📦 ${{ env.DEVICE_NAME }} BakaSU 内核
+
+            | 项目 | 值 |
+            |------|-----|
+            | 设备 | ${{ env.DEVICE_NAME }} (`${{ env.DEVICE_CODENAME }}`) |
+            | 平台 | `${{ env.CPU }}` / `${{ env.KANDROID_VERSION }}` / `${{ env.TKERNEL_VERSION }}` |
+            | 源码 | `OnePlusOSS/kernel_manifest` @ `oneplus/sm8750` (`oneplus_pad_2_pro.xml`) |
+            | BakaSU | `${{ env.KSUVER }}` (`${{ env.KSU_BRANCH }}` @ `${{ env.KSU_SHORT_SHA }}` / `${{ env.KSU_TAG_NAME }}`) |
+            | 钩子方式 | ${{ env.EFFECTIVE_SUSFS == 'true' && 'SUSFS Inline Hook' || 'Tracepoint Syscall Redirect' }} |
+            | SUSFS | ${{ env.SUSVER }} — `${{ env.SUSFS_BRANCH_NAME }}` |
+            | 拥塞控制 | ${{ env.ENABLE_BBRV3 == 'true' && 'BBRv3（默认 `bbr3`，保留 `bbr`）' || 'BBRv1（默认 `bbr`）' }} |
+            | 内核后缀 | `${{ env.KERNEL_SUFFIX }}` |
+            | KPM | ❌ BakaSU 上游已无此选项 |
+            | ZIP SHA256 | `${{ env.ZIP_SHA256 }}` |
+          tag_name: ${{ env.KSUVER }}
+          prerelease: false
+          files: ${{ env.ZIP_NAME }}
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            if [ "${{ job.status }}" = "success" ]; then
+              echo "## 🟢 ${{ env.DEVICE_NAME }} — BakaSU ${{ env.KSUVER }}"
+            else
+              echo "## 🔴 ${{ env.DEVICE_NAME }} — BakaSU ${{ env.KSUVER }}"
+            fi
+            echo ""
+            echo "| 项目 | 值 |"
+            echo "|------|-----|"
+            echo "| 平台 | \`${{ env.CPU }}\` / \`${{ env.KANDROID_VERSION }}\` / \`${{ env.TKERNEL_VERSION }}\` |"
+            echo "| 源码 | \`OnePlusOSS/kernel_manifest\` @ \`oneplus/sm8750\` |"
+            echo "| BakaSU | \`${{ env.KSUVER }}\` (\`${{ env.KSU_BRANCH }}\` @ \`${{ env.KSU_SHORT_SHA }}\`) |"
+            echo "| 钩子方式 | ${{ env.EFFECTIVE_SUSFS == 'true' && 'SUSFS Inline Hook' || 'Tracepoint Syscall Redirect' }} |"
+            echo "| SUSFS | \`${{ env.SUSVER }}\` / \`${{ env.SUSFS_BRANCH_NAME }}\` |"
+            echo "| 拥塞控制 | ${{ env.ENABLE_BBRV3 == 'true' && 'BBRv3' || 'BBRv1' }} |"
+            echo "| sched_ext | ${{ env.ENABLE_SCHED_EXT == 'true' && '✅ 已合入' || '❌ 未合入' }} |"
+            echo "| ZIP | \`${{ env.ZIP_NAME }}\` |"
+            echo "| Image SHA256 | \`${{ env.IMAGE_SHA256 }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
