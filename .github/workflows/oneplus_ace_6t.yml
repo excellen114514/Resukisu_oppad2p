@@ -45,6 +45,10 @@ name: BakaSU_OnePlus_Ace_6T
 #     所以 lz4k/lz4kd 在本设备上装不上；enable_zram 开启时该步骤会明确跳过而不是失败。
 
 on:
+  # 仅特性分支的 push 触发，用于提交前的 CI 验证；main 的 push 不触发
+  push:
+    branches:
+      - feat/ace6t-bakasu
   workflow_dispatch:
     inputs:
       ksu_meta:
@@ -114,10 +118,13 @@ jobs:
 
       # 四个开关。schedule 触发时 workflow_dispatch 的 inputs 是空的，
       # 用 github.event_name 兜底成「开」，保证每日构建行为与手动全开一致。
-      ENABLE_SUSFS: ${{ (github.event_name == 'schedule' || inputs.enable_susfs) && 'true' || 'false' }}
-      ENABLE_BBRV3: ${{ (github.event_name == 'schedule' || inputs.enable_bbrv3) && 'true' || 'false' }}
-      ENABLE_ZRAM: ${{ (github.event_name == 'schedule' || inputs.enable_zram) && 'true' || 'false' }}
-      CREATE_RELEASE: ${{ (github.event_name == 'schedule' || inputs.create_release) && 'true' || 'false' }}
+      # 非 workflow_dispatch（schedule / push）时 inputs 为空，这几个开关默认按「开」处理；
+      # workflow_dispatch 则完全服从表单里的布尔值。
+      ENABLE_SUSFS: ${{ (github.event_name != 'workflow_dispatch' || inputs.enable_susfs) && 'true' || 'false' }}
+      ENABLE_BBRV3: ${{ (github.event_name != 'workflow_dispatch' || inputs.enable_bbrv3) && 'true' || 'false' }}
+      ENABLE_ZRAM: ${{ (github.event_name != 'workflow_dispatch' || inputs.enable_zram) && 'true' || 'false' }}
+      # push 触发的验证只编译、不发 Release（避免和 pad2pro 的 KSUVER tag 冲突）
+      CREATE_RELEASE: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.create_release)) && 'true' || 'false' }}
 
       # 自由格式输入统一转成环境变量，避免直接拼接进脚本产生注入风险
       KSU_META: ${{ inputs.ksu_meta }}
