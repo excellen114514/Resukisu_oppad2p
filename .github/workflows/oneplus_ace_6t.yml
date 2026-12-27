@@ -108,7 +108,12 @@ jobs:
 
       BAKASU_REPO: "https://github.com/Baka-SU/BakaSU"
       BAKASU_RAW: "https://raw.githubusercontent.com/Baka-SU/BakaSU"
-      SUSFS4KSU_REPO: "https://gitlab.com/simonpunk/susfs4ksu.git"
+      # 6.12.38 基线专用：simonpunk/susfs4ksu 的 gki-android16-6.12 分支 2025-11-17 才建立，
+      # 补丁基于 6.12.69+（vma_pages 已改名 vma_data_pages），对 6.12.38 用 -F3 会错位——
+      # show_smap 的 hunk 被塞进 smaps_rollup_open()、show_smaps_rollup 的 hunk 被塞进
+      # pte_is_pinned()，编译期报 use of undeclared identifier 'vma'。
+      # cctv18/susfs4oki 的 oki-android16-6.12 按 6.12.38 rebase，零 fuzz 可打（仍差 2 处小上下文）。
+      SUSFS4KSU_REPO: "https://github.com/cctv18/susfs4oki.git"
       BBR3_PATCH_BASE: "https://raw.githubusercontent.com/WildKernels/kernel_patches/main/common/bbrv3"
       SUKISU_PATCH_REPO: "https://github.com/ShirkNeko/SukiSU_patch.git"
       # 官方 Kernel-SU/AnyKernel3 的版本闸门不含 6.12（只放行 5.1* / 6.1* / 6.6*），
@@ -393,7 +398,8 @@ jobs:
 
           cd kernel_workspace
 
-          SUSFS_BRANCH="gki-${KANDROID_VERSION}-${KERNEL_VERSION}"
+          # susfs4oki 的分支命名是 oki-<android>-<kernel>；补丁文件名仍沿用 gki- 前缀
+          SUSFS_BRANCH="oki-${KANDROID_VERSION}-${KERNEL_VERSION}"
           git clone --depth=1 -b "$SUSFS_BRANCH" "${SUSFS4KSU_REPO}" susfs4ksu
 
           cd susfs4ksu
@@ -433,23 +439,80 @@ jobs:
 
           cd common
 
-          # 先 dry-run，再真正应用，避免 patch 半途失败留下脏树。
-          # 注意：susfs4ksu 的补丁一次只 rebase 到一个 sublevel，本设备基线是
-          # 6.12.38，若上游已 rebase 到更高的 sublevel，个别 hunk 可能被拒——
-          # 这里会打印 reject 详情并失败，可用 susfs_meta 回滚到匹配的提交。
-          if patch -p1 --dry-run -F 3 < "$SUSFS_PATCH" >/dev/null 2>&1; then
-            patch -p1 -F 3 < "$SUSFS_PATCH"
-            echo "✅ SUSFS 补丁应用成功"
-          elif patch -p1 -R --dry-run -F 3 < "$SUSFS_PATCH" >/dev/null 2>&1; then
+          # 严格 -F0：拒绝 fuzzy 匹配。
+          # 6.12 基线是 6.12.38，oki 分支已按它 rebase；万一上游再 rebase 到别的 sublevel，
+          # 宁可在这里失败，也不要像 -F3 那样把 hunk 静默塞进错误函数（编译期才炸）。
+          if patch -p1 --dry-run -F0 < "$SUSFS_PATCH" >/dev/null 2>&1; then
+            patch -p1 -F0 < "$SUSFS_PATCH"
+            echo "✅ SUSFS 补丁干净应用（零 fuzz）"
+          elif patch -p1 -R --dry-run -F0 < "$SUSFS_PATCH" >/dev/null 2>&1; then
             echo "✅ SUSFS 补丁已应用，跳过"
           else
-            echo "❌ SUSFS 补丁无法应用到 ${TKERNEL_VERSION} 基线"
-            echo "   ---- dry-run reject 详情 ----"
-            patch -p1 --dry-run -F 3 < "$SUSFS_PATCH" || true
-            echo "   → susfs4ksu 的补丁一次只 rebase 到一个 sublevel。"
-            echo "     用 susfs_meta 传提交哈希或 HEAD~N 回滚到与 ${TKERNEL_VERSION} 匹配的版本。"
+            # 6.12.38 上 oki 补丁有 2 个 hunk 上下文漂移（都是纯插入）：
+            #   fs/proc/base.c           补丁上下文要求后面有 <linux/dma-buf.h>，6.12.38 没有
+            #   security/selinux/hooks.c 补丁上下文要求后面是 ANDROID KMI 注释，6.12.38 是 SECMARK 注释
+            # 先让这两处 hunk 落空，再用内嵌脚本把内容插到正确锚点。
+            echo "ℹ️ 存在不能零 fuzz 应用的 hunk，应用 6.12.38 适配"
+            patch -p1 -F0 < "$SUSFS_PATCH" || true
+
+            REJ_FILES="$(find . -name '*.rej' | sort)"
+            EXPECTED="$(printf '%s\n' ./fs/proc/base.c.rej ./security/selinux/hooks.c.rej | sort)"
+            if [ "$REJ_FILES" != "$EXPECTED" ]; then
+              echo "❌ 未预期的 reject 集合（本工作流只为 6.12.38 适配了下面两处）："
+              echo "   期望: ./fs/proc/base.c.rej ./security/selinux/hooks.c.rej"
+              echo "   实际: ${REJ_FILES}"
+              exit 1
+            fi
+
+            python3 - <<'PYEOF'
+          import io
+          
+          p = "fs/proc/base.c"
+          t = io.open(p, encoding="utf-8", newline="").read()
+          anchor = "#include <linux/cpufreq_times.h>\n"
+          add = (
+              "#if defined(CONFIG_KSU_SUSFS_SUS_MAP) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)\n"
+              "#include <linux/susfs_def.h>\n"
+              "#endif // #if defined(CONFIG_KSU_SUSFS_SUS_MAP) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)\n"
+          )
+          if "include <linux/susfs_def.h>" not in t:
+              assert anchor in t, "fs/proc/base.c anchor missing"
+              t = t.replace(anchor, anchor + add, 1)
+              io.open(p, "w", encoding="utf-8", newline="").write(t)
+              print("patched fs/proc/base.c")
+          
+          p = "security/selinux/hooks.c"
+          t = io.open(p, encoding="utf-8", newline="").read()
+          anchor = "struct selinux_state selinux_state;\n"
+          add = (
+              "#ifdef CONFIG_KSU_SUSFS\n"
+              "extern bool ksu_selinux_hide_running __read_mostly;\n"
+              "extern int susfs_security_context_to_sid(const char *scontext, u32 scontext_len, u32 *sid, gfp_t gfp);\n"
+              "extern int susfs_security_context_to_sid_force(const char *scontext, u32 scontext_len, u32 *sid);\n"
+              "#endif // #ifdef CONFIG_KSU_SUSFS\n"
+          )
+          if "extern bool ksu_selinux_hide_running __read_mostly;" not in t:
+              assert anchor in t, "security/selinux/hooks.c anchor missing"
+              t = t.replace(anchor, anchor + add, 1)
+              io.open(p, "w", encoding="utf-8", newline="").write(t)
+              print("patched security/selinux/hooks.c")
+          PYEOF
+
+            find . -name '*.rej' -delete
+            echo "✅ 已补齐 6.12.38 两处上下文漂移"
+          fi
+
+          find . -name '*.orig' -delete
+          REJ_LEFT="$(find . -name '*.rej' | wc -l)"
+          if [ "$REJ_LEFT" -ne 0 ]; then
+            echo "❌ 仍有 ${REJ_LEFT} 个 .rej 未解决："
+            find . -name '*.rej'
             exit 1
           fi
+
+          # 落地断言：防止补丁“成功”但内容没进去
+          grep -q 'include <linux/susfs_def.h>' fs/proc/base.c || { echo "❌ fs/proc/base.c 缺少 susfs_def.h include"; exit 1; }
+          grep -q 'extern bool ksu_selinux_hide_running __read_mostly;' security/selinux/hooks.c || { echo "❌ security/selinux/hooks.c 缺少 extern 声明"; exit 1; }
 
           # ---- BakaSU inline_hook_check 预检（动态版）----
           # 上游 kernel/tools/inline_hook_check.mk 在编译期逐个 grep 内联钩子，
