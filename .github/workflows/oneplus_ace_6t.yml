@@ -676,6 +676,18 @@ jobs:
           grep -q 'config TCP_CONG_BBR3' ./net/ipv4/Kconfig || { echo "❌ 补丁后 net/ipv4/Kconfig 仍无 TCP_CONG_BBR3"; exit 1; }
           grep -q 'config DEFAULT_BBR3' ./net/ipv4/Kconfig || { echo "❌ 补丁后 net/ipv4/Kconfig 仍无 DEFAULT_BBR3"; exit 1; }
 
+          # 该 6.12 补丁自身有一处笔误：DEFAULT_TCP_CONG 里加的是
+          #   default "bbr3" if DEFAULT_BBR      ← 应为 DEFAULT_BBR3
+          # 于是 DEFAULT_BBR3=y 时 DEFAULT_TCP_CONG 仍算出 "cubic"（6.6 那份补丁是对的）。
+          # 修正为 DEFAULT_BBR3，否则默认拥塞控制不会是 bbr3。
+          sed -i 's/^\([[:space:]]*default "bbr3" if \)DEFAULT_BBR$/\1DEFAULT_BBR3/' ./net/ipv4/Kconfig
+          grep -q 'default "bbr3" if DEFAULT_BBR3' ./net/ipv4/Kconfig || {
+            echo "❌ BBRv3 Kconfig 修正失败：找不到 default \"bbr3\" if DEFAULT_BBR3"
+            grep -n 'bbr3' ./net/ipv4/Kconfig || true
+            exit 1
+          }
+          echo "✅ 已修正补丁笔误：default \"bbr3\" if DEFAULT_BBR3"
+
           # KMI 保护校验：6.12 厂商模块靠 CRC 校验，补丁若破坏导出结构布局会
           # 「编译过但模块拒载、无法开机」。该补丁用 ANDROID_KABI_IGNORE /
           # ANDROID_KABI_BYTE_SIZE / __kabi_renamed 保布局，这里确认这些保护确实在。
