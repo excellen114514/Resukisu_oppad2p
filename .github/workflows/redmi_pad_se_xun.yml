@@ -94,9 +94,6 @@ jobs:
       CREATE_RELEASE: ${{ (github.event_name == 'workflow_dispatch' && inputs.create_release) && 'true' || 'false' }}
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
       - name: Maximize build space
         uses: easimon/maximize-build-space@master
         with:
@@ -111,6 +108,12 @@ jobs:
           remove-android: 'true'
           remove-haskell: 'true'
           remove-codeql: 'true'
+
+      # 必须在 maximize 之后 checkout：该 action 会把新建的 LVM 卷挂到
+      # $GITHUB_WORKSPACE，挂载前检出的仓库会被空卷整个盖住（configs/xun、
+      # scripts/xun 全部丢失）。
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Configure Git
         run: |
