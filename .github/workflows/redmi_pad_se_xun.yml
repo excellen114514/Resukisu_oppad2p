@@ -94,27 +94,26 @@ jobs:
       CREATE_RELEASE: ${{ (github.event_name == 'workflow_dispatch' && inputs.create_release) && 'true' || 'false' }}
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
       - name: Maximize build space
         uses: easimon/maximize-build-space@master
         with:
           root-reserve-mb: 8192
           temp-reserve-mb: 2048
+          # swap 由该 action 在 LVM 卷里创建，不会占用根分区。
+          # 不要再像旧版那样在根分区 fallocate /swapfile：
+          # root-reserve-mb=8192 时根分区只剩约 8G，再建 8G swap 会写满根盘，
+          # runner 会立刻失联，日志表现为该步骤停在 in_progress、job failure。
+          swap-size-mb: '8192'
           remove-dotnet: 'true'
           remove-android: 'true'
           remove-haskell: 'true'
           remove-codeql: 'true'
 
-      - name: Add swap space for FullLTO linking
-        run: |
-          set -euo pipefail
-          sudo fallocate -l 8G /swapfile
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
-          free -h
+      # 必须在 maximize 之后 checkout：该 action 会把新建的 LVM 卷挂到
+      # $GITHUB_WORKSPACE，挂载前检出的仓库会被空卷整个盖住（configs/xun、
+      # scripts/xun 全部丢失）。
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Configure Git
         run: |
