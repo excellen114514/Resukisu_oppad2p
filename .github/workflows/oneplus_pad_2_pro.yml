@@ -102,6 +102,8 @@ jobs:
       ENABLE_BBRV3: ${{ (github.event_name == 'schedule' || inputs.enable_bbrv3) && 'true' || 'false' }}
       ENABLE_SCHED_EXT: ${{ (github.event_name == 'schedule' || inputs.enable_sched_ext) && 'true' || 'false' }}
       CREATE_RELEASE: ${{ (github.event_name == 'schedule' || inputs.create_release) && 'true' || 'false' }}
+      # Release tag 追加设备后缀，和 ace6t 的 tag 区分开（两者 KSUVER 可能相同）
+      RELEASE_TAG_SUFFIX: "oppad2pro"
 
       # 自由格式输入统一转成环境变量，避免直接拼接进脚本产生注入风险
       KSU_META: ${{ inputs.ksu_meta }}
@@ -880,7 +882,7 @@ jobs:
             | 内核后缀 | `${{ env.KERNEL_SUFFIX }}` |
             | KPM | ❌ BakaSU 上游已无此选项 |
             | ZIP SHA256 | `${{ env.ZIP_SHA256 }}` |
-          tag_name: ${{ env.KSUVER }}
+          tag_name: ${{ env.KSUVER }}-${{ env.RELEASE_TAG_SUFFIX }}
           prerelease: false
           files: ${{ env.ZIP_NAME }}
           fail_on_unmatched_files: true
