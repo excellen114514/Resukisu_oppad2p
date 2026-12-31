@@ -53,16 +53,17 @@ jobs:
           done
 
           # 删除所有剩余的 Tag（那些没有对应 Release 的 Tag）
+          # 用 /tags 而不是 /git/refs/tags：仓库里一个 tag 都没有时，
+          # /git/refs/tags 会返回 404（并让 jq 报错），/tags 则返回空数组。
           echo "Fetching all tags to clean up any leftovers..."
           mapfile -t tag_refs < <(
-            gh api --paginate --slurp "repos/${GH_REPO}/git/refs/tags?per_page=100" \
-              | jq -r '(add // [])[] | .ref'
+            gh api --paginate --slurp "repos/${GH_REPO}/tags?per_page=100" \
+              | jq -r '(add // [])[] | .name'
           )
 
           echo "Found ${#tag_refs[@]} leftover tag(s)."
-          for ref in "${tag_refs[@]}"; do
-            [ -n "$ref" ] || continue
-            tag_name="${ref#refs/tags/}"
+          for tag_name in "${tag_refs[@]}"; do
+            [ -n "$tag_name" ] || continue
             encoded_tag="$(jq -rn --arg t "$tag_name" '$t | @uri')"
             echo "Deleting tag ${tag_name}..."
             gh api --method DELETE "repos/${GH_REPO}/git/refs/tags/${encoded_tag}" >/dev/null || true
