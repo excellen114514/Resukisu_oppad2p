@@ -128,8 +128,10 @@ jobs:
       ENABLE_SUSFS: ${{ (github.event_name != 'workflow_dispatch' || inputs.enable_susfs) && 'true' || 'false' }}
       ENABLE_BBRV3: ${{ (github.event_name != 'workflow_dispatch' || inputs.enable_bbrv3) && 'true' || 'false' }}
       ENABLE_ZRAM: ${{ (github.event_name != 'workflow_dispatch' || inputs.enable_zram) && 'true' || 'false' }}
-      # push 触发的验证只编译、不发 Release（避免和 pad2pro 的 KSUVER tag 冲突）
-      CREATE_RELEASE: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.create_release)) && 'true' || 'false' }}
+      # Release tag 不再复用裸 KSUVER：追加设备后缀，避免 ace6t / pad2pro 互相覆盖。
+      # schedule / push 默认发布；workflow_dispatch 服从表单。
+      CREATE_RELEASE: ${{ (github.event_name != 'workflow_dispatch' || inputs.create_release) && 'true' || 'false' }}
+      RELEASE_TAG_SUFFIX: "ace6t"
 
       # 自由格式输入统一转成环境变量，避免直接拼接进脚本产生注入风险
       KSU_META: ${{ inputs.ksu_meta }}
@@ -1208,7 +1210,7 @@ jobs:
             | 内核后缀 | `${{ env.KERNEL_SUFFIX_USED }}` |
             | KPM | ❌ BakaSU 上游已无此选项 |
             | ZIP SHA256 | `${{ env.ZIP_SHA256 }}` |
-          tag_name: ${{ env.KSUVER }}
+          tag_name: ${{ env.KSUVER }}-${{ env.RELEASE_TAG_SUFFIX }}
           prerelease: false
           files: ${{ env.ZIP_NAME }}
           fail_on_unmatched_files: true
