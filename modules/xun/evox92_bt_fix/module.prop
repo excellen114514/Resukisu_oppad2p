@@ -1,0 +1,6 @@
+id=xun_evox92_bt_fix
+name=Redmi Pad SE (xun) EvoX 9.2 Bluetooth Audio Fix
+version=v1.0.0
+versionCode=100
+author=xun-bakasu
+description=Restores hal_audio_sysbta SELinux policy (removed in bangprovn/android_device_xiaomi_xun@95ba268d) to fix Bluetooth audio on Evolution X 9.2 (Android 14) with BakaSU/KernelSU.
