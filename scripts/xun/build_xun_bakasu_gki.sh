@@ -67,6 +67,20 @@ else
   echo "[2/7] Reusing existing kernel tree at ${KERNEL_DIR}"
 fi
 
+# 2.5 修复 xun 电池栈 fw_devlink 死锁：5.15.150+ 会把 DT 的复数 io-channels
+# 识别为 probe 依赖，生成 nopmi-chg -> wusb3801 的强制链接；而 wusb3801 的
+# probe 又等待 nopmi-chg 注册的 "usb" power_supply，导致两者永久 defer，
+# "battery" 永不注册。恢复原厂 5.15.x 的单数 io-channel 匹配去掉该假依赖。
+FW_DEVLINK_PATCH="${REPO_ROOT}/patches/xun/0001-of-property-fw-devlunk-ignore-io-channels.patch"
+if git -C "${KERNEL_DIR}" apply --reverse --check "${FW_DEVLINK_PATCH}" 2>/dev/null; then
+  echo "  fw_devlink io-channels patch already applied"
+else
+  git -C "${KERNEL_DIR}" apply --check "${FW_DEVLINK_PATCH}"
+  git -C "${KERNEL_DIR}" apply "${FW_DEVLINK_PATCH}"
+fi
+grep -q 'DEFINE_SIMPLE_PROP(io_channels, "io-channel", "#io-channel-cells")' "${KERNEL_DIR}/drivers/of/property.c" \
+  || { echo "ERROR: fw_devlink io-channels patch did not take effect"; exit 1; }
+
 # 3. Integrate BakaSU (full clone required because kernel/Kbuild counts git commits)
 echo "[3/7] Setting up BakaSU (${KSU_REF})..."
 if [ ! -d "${WORKDIR}/KernelSU/.git" ]; then

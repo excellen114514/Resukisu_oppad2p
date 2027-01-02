@@ -162,6 +162,29 @@ jobs:
 
           echo "✅ AOSP GKI kernel: ${KERNEL_BRANCH} -> ${TKERNEL_VERSION} (${KERNEL_COMMIT})"
 
+      # 5.15.150+ 的 fw_devlink 会把 nopmi-chg 的 io-channels 当成 probe 依赖，
+      # 建成 nopmi-chg -> wusb3801 的强链接；而 wusb3801 probe 又等待 nopmi-chg
+      # 注册的 "usb" power_supply，两者互相 -EPROBE_DEFER，battery 节点永远不出现。
+      # 恢复原厂 5.15.x 的 "io-channel"（单数）匹配，去掉这条假依赖。
+      - name: Patch fw_devlink io-channels false dependency (xun battery stack)
+        run: |
+          set -euo pipefail
+          PATCH="${GITHUB_WORKSPACE}/patches/xun/0001-of-property-fw-devlunk-ignore-io-channels.patch"
+          if git -C kernel_workspace/common apply --reverse --check "$PATCH" 2>/dev/null; then
+            echo "fw_devlink io-channels patch 已应用"
+          else
+            git -C kernel_workspace/common apply --check "$PATCH"
+            git -C kernel_workspace/common apply "$PATCH"
+            echo "已应用 fw_devlink io-channels 回退补丁"
+          fi
+          PROP="kernel_workspace/common/drivers/of/property.c"
+          grep -q 'DEFINE_SIMPLE_PROP(io_channels, "io-channel", "#io-channel-cells")' "$PROP"
+          if grep -q 'DEFINE_SIMPLE_PROP(io_channels, "io-channels"' "$PROP"; then
+            echo "❌ property.c 仍把复数 io-channels 作为 fw_devlink supplier"
+            exit 1
+          fi
+          echo "✅ fw_devlink 不再为 io-channels 建立阻塞 probe 的 supplier 链接"
+
       - name: Resolve & integrate BakaSU (GKI Tracepoint Hook, NO SUSFS)
         run: |
           set -euo pipefail

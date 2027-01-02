@@ -36,6 +36,12 @@
    - 采用 BakaSU 官方 GKI 指南推荐的 `CONFIG_LTO_CLANG_THIN=y`（ThinLTO），并保持 `CONFIG_CFI_CLANG=y`、`CONFIG_CFI_CLANG_SHADOW=y`、`CONFIG_DEBUG_INFO=y`、`CONFIG_DEBUG_INFO_BTF=y`、`CONFIG_DEBUG_INFO_BTF_MODULES=y`、`CONFIG_MODVERSIONS=y`、`CONFIG_SMP=y`、`CONFIG_PREEMPT=y`、`CONFIG_MODULE_UNLOAD=y` 完整开启（`DEBUG_INFO_BTF_MODULES` 直接影响 `struct module` 布局与 `module_layout` CRC，不可关闭），同时关闭 `CONFIG_TRIM_UNUSED_KSYMS` 以确保导出符号面是原厂的超集。
    - 构建完成后自动运行 `scripts/xun/verify_kmi_crc.py`，逐项比对 `out/vmlinux.symvers` 与 Evolution X 底包全部 459 个厂商 `.ko` 模块的导入符号 CRC 基线（`configs/xun/xun-evox-crc.tsv`），确保 **0 CRC 不符、0 未解析符号缺口**。
 
+4. **电池驱动栈的 fw_devlink 修复**：
+   - 反复验证的结论：电池不可读与 LTO 模式（ThinLTO/FullLTO）**无关**。ThinLTO 与 FullLTO 产物都会出现同样的问题。
+   - 根因：`nopmi-chg` 的 platform 设备被 fw_devlink 以 `supplier 0-0060 not ready` 阻塞（`0-0060` 是 `wusb3801@60`），而 `wusb3801x` 的 probe 第一步就是 `power_supply_get_by_name("usb")`，取不到就返回 `-EPROBE_DEFER`；`usb`/`battery` 两个 power_supply 恰恰由 `nopmi-chg` 自己注册，形成循环等待。`bq2589x`（`bbc`）与 `sh366101`（`bms`）其实已经正常绑定并持续上报电量/电流，只是上层 `battery` 节点缺失，health HAL 只能报告.level=0 / present=false。
+   - 版本差异：原厂 `5.15.74–5.15.120` 的 `drivers/of/property.c` 对此属性匹配的是单数 `io-channel`，不会把设备树里的 `io-channels` 建为 probe 依赖；`5.15.150` 起（本构建的 `5.15.223` 也包含）改为匹配复数 `io-channels`。本仓库通过 `patches/xun/0001-of-property-fw-devlunk-ignore-io-channels.patch` 恢复单数名称，让 `nopmi-chg` 先 probe 并注册 `battery`/`usb`，随后 `wusb3801` 自动 probe 成功。
+   - 该补丁由 GitHub Actions 的 “Patch fw_devlink io-channels false dependency” 步骤和本地脚本共同应用，并断言结果已生效；补丁不匹配时会直接失败，避免静默回退。
+
 ## 3. 可复现构建步骤
 
 ### 方式一：本地一键复现
@@ -70,6 +76,25 @@ make -C common O=out -j"$(nproc)" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
 ### 方式二：GitHub Actions 云端构建
 
 在仓库 **Actions → `BakaSU_Redmi_Pad_SE_xun` → Run workflow** 中点击运行即可。
+
+## 3.1 验证电池驱动的设备端检查
+
+刷入后可在设备上执行（需要 root）：
+
+```bash
+su -c 'ls /sys/class/power_supply'                  # 应出现 battery、usb、bbc、bms
+su -c 'cat /sys/class/power_supply/battery/capacity'
+su -c 'dumpsys battery'                             # level 应为真实值，present: true
+su -c 'cat /sys/kernel/debug/devices_deferred'      # 应不再有 0-0060 / nopmi-chg
+```
+
+如果只在设备上看到 `bbc`、`bms` 而没有 `battery`，且如下命令显示
+`0-0060` 与 `soc:qcom,nopmi-chg platform: supplier 0-0060 not ready`，
+说明内核仍然把 `io-channels` 当成了 fw_devlink 依赖，需要确认刷入的镜像包含本补丁：
+
+```bash
+su -c 'cat /sys/kernel/debug/devices_deferred'
+```
 
 ## 4. 构建产物路径与刷入方式
 
