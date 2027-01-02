@@ -1,0 +1,38 @@
+From: xun-bakasu <xun-bakasu@localhost>
+Subject: [PATCH] of: property: restore pre-5.15.150 "io-channel" fw_devlink
+ property name for xun vendor Bluetooth/WiFi and charger stack
+
+5.15.150 backported the change that makes fw_devlink infer suppliers from
+the plural "io-channels" property as well as the singular "io-channel".
+On Redmi Pad SE (xun), qcom,nopmi-chg lists io-channels pointing at
+wusb3801's IIO provider.  With the plural name fw_devlink now creates a
+blocking device link nopmi-chg -> wusb3801 (supplier 0-0060 not ready).
+
+wusb3801x's probe, however, starts with
+power_supply_get_by_name("usb") and returns -EPROBE_DEFER until that supply
+exists.  The only driver that registers "usb" on xun is nopmi-chg, which
+cannot probe until wusb3801 is bound.  Both devices stay deferred forever
+and the "battery" power_supply is never registered, so Android's health HAL
+reports no battery (level 0, present=false; Settings shows
+"problem reading battery meter").
+
+Stock xun kernels (5.15.74-5.15.120) matched only the singular
+"io-channel" property, so this io-channels reference did not become a
+probe dependency; nopmi-chg probed first, registered battery/usb, and
+wusb3801 then probed successfully.  Restore that property name to keep
+the vendor module probe order working.  IIO consumers still get proper
+deferred probing through the IIO lookup APIs themselves.
+
+---
+diff --git a/drivers/of/property.c b/drivers/of/property.c
+--- a/drivers/of/property.c
++++ b/drivers/of/property.c
+@@ -1276,7 +1276,7 @@ DEFINE_SIMPLE_PROP(mboxes, "mboxes", "#mbox-cells")
+ DEFINE_SIMPLE_PROP(interconnects, "interconnects", "#interconnect-cells")
+ DEFINE_SIMPLE_PROP(iommus, "iommus", "#iommu-cells")
+ DEFINE_SIMPLE_PROP(mboxes, "mboxes", "#mbox-cells")
+-DEFINE_SIMPLE_PROP(io_channels, "io-channels", "#io-channel-cells")
++DEFINE_SIMPLE_PROP(io_channels, "io-channel", "#io-channel-cells")
+ DEFINE_SIMPLE_PROP(interrupt_parent, "interrupt-parent", NULL)
+ DEFINE_SIMPLE_PROP(dmas, "dmas", "#dma-cells")
+ DEFINE_SIMPLE_PROP(power_domains, "power-domains", "#power-domain-cells")
