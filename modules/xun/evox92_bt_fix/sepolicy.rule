@@ -1,0 +1,34 @@
+# ==============================================================================
+# Redmi Pad SE (xun) Evolution X 9.2 (Android 14) Bluetooth Audio SEPolicy Fix
+#
+# Root cause:
+#   bangprovn/android_device_xiaomi_xun commit 95ba268d removed
+#   `hal_server_domain(hal_audio_sysbta, hal_audio)` and
+#   `allow hal_audio_sysbta vendor_default_prop:file read;`
+#   from sepolicy/private/hal_audio_sysbta.te.
+#   As a result, /system/bin/hw/android.hardware.bluetooth.audio-service-system
+#   (domain hal_audio_sysbta) cannot register IBluetoothAudioProviderFactory/sysbta
+#   or IDevicesFactory/sysbta under SELinux enforcing, breaking Bluetooth audio.
+#
+# Syntax: KernelSU / BakaSU ksud sepolicy.rule format (space-separated, no ';')
+# ==============================================================================
+
+# 1. Restore hal_server_domain(hal_audio_sysbta, hal_audio)
+typeattribute hal_audio_sysbta halserverdomain
+typeattribute hal_audio_sysbta hal_audio
+typeattribute hal_audio_sysbta hal_audio_server
+
+# 2. Restore vendor_default_prop read access
+allow hal_audio_sysbta vendor_default_prop file { read open getattr map }
+
+# 3. Ensure AIDL/HIDL registration and Binder/HwBinder IPC with audioserver & bluetooth
+allow hal_audio_sysbta servicemanager binder { call transfer }
+allow hal_audio_sysbta hwservicemanager binder { call transfer }
+allow hal_audio_sysbta hal_audio_service service_manager { add find }
+allow hal_audio_sysbta hal_audio_hwservice hwservice_manager { add find }
+allow hal_audio_sysbta audioserver binder { call transfer }
+allow hal_audio_sysbta bluetooth binder { call transfer }
+allow audioserver hal_audio_sysbta binder { call transfer }
+allow bluetooth hal_audio_sysbta binder { call transfer }
+allow hal_audio_sysbta audioserver fd use
+allow hal_audio_sysbta bluetooth fd use

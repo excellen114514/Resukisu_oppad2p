@@ -30,10 +30,12 @@ on:
   push:
     branches:
       - bakasu-xun-evolutionx-gki
+      - fix/xun-evox92-bt-bakasu
     paths:
       - '.github/workflows/redmi_pad_se_xun.yml'
       - 'configs/xun/**'
       - 'scripts/xun/**'
+      - 'modules/xun/**'
   workflow_dispatch:
     inputs:
       ksu_meta:
@@ -334,7 +336,7 @@ jobs:
             configs/xun/xun-evox-crc.tsv \
             configs/xun/xun-evox-module-exports.txt
 
-      - name: Package Image, GKI v4 boot.img, and AnyKernel3 zip
+      - name: Package Image, GKI v4 boot.img, AnyKernel3 zip, and EvoX 9.2 BT Fix Module
         run: |
           set -euo pipefail
 
@@ -358,7 +360,7 @@ jobs:
             echo "❌ AnyKernel3 版本闸门不含 5.1*，无法用于 5.15 设备"
             exit 1
           }
-          sed -i "s/^kernel\.string=.*/kernel.string=Redmi Pad SE (xun) Evolution X BakaSU GKI 5.15 (${KERNEL_RELEASE})/" AnyKernel3/anykernel.sh
+          sed -i "s/^kernel\.string=.*/kernel.string=Redmi Pad SE (xun) Evolution X 9.2 BakaSU GKI 5.15 (${KERNEL_RELEASE})/" AnyKernel3/anykernel.sh
           rm -rf AnyKernel3/.git
           cp "$IMAGE" AnyKernel3/Image
 
@@ -368,12 +370,20 @@ jobs:
             zip -r9 "${GITHUB_WORKSPACE}/dist/${ZIP_NAME}" . -x "*.git*" -x "*.zip"
           )
 
+          BT_MOD_NAME="KSU_Module_EvoX92_BT_Fix_${DEVICE_NAME_SAFE}_v1.0.0.zip"
+          (
+            cd modules/xun/evox92_bt_fix
+            zip -r9 "${GITHUB_WORKSPACE}/dist/${BT_MOD_NAME}" . -x "*.git*" -x "*.zip"
+          )
+
           {
             echo "ZIP_NAME=${ZIP_NAME}"
             echo "BOOT_IMG_NAME=${BOOT_IMG_NAME}"
+            echo "BT_MOD_NAME=${BT_MOD_NAME}"
             echo "IMAGE_SHA256=$(sha256sum dist/Image | awk '{print $1}')"
             echo "BOOT_IMG_SHA256=$(sha256sum "dist/${BOOT_IMG_NAME}" | awk '{print $1}')"
             echo "ZIP_SHA256=$(sha256sum "dist/${ZIP_NAME}" | awk '{print $1}')"
+            echo "BT_MOD_SHA256=$(sha256sum "dist/${BT_MOD_NAME}" | awk '{print $1}')"
           } >> "$GITHUB_ENV"
 
           ls -lh dist/
@@ -385,6 +395,7 @@ jobs:
           path: |
             dist/${{ env.ZIP_NAME }}
             dist/${{ env.BOOT_IMG_NAME }}
+            dist/${{ env.BT_MOD_NAME }}
             dist/Image
           retention-days: 30
           if-no-files-found: error
@@ -393,27 +404,30 @@ jobs:
         if: env.CREATE_RELEASE == 'true'
         uses: softprops/action-gh-release@v3
         with:
-          name: Release ${{ env.DATE }} — Redmi Pad SE (xun) BakaSU ${{ env.KSUVER }} (noSUSFS)
+          name: Release ${{ env.DATE }} — Redmi Pad SE (xun) EvoX 9.2 BakaSU ${{ env.KSUVER }} (noSUSFS)
           body: |
-            ## 📦 Xiaomi Redmi Pad SE (`xun`) Evolution X BakaSU GKI 5.15 内核
+            ## 📦 Xiaomi Redmi Pad SE (`xun`) Evolution X 9.2 BakaSU GKI 5.15 内核 + 蓝牙修复模块
 
             | 项目 | 值 |
             |------|-----|
             | 设备 | Xiaomi Redmi Pad SE (`xun`) / SM6225 (Snapdragon 680) |
-            | 目标系统 | Evolution X (Android 14) |
+            | 目标系统 | Evolution X 9.2 / 8.3 (Android 14) |
             | 内核基线 | AOSP GKI 2.0 `${{ env.KERNEL_BRANCH }}` (`${{ env.KERNEL_RELEASE }}`, KMI `android13-8`) |
             | defconfig | `arch/arm64/configs/gki_defconfig` + `configs/xun/bakasu_gki.fragment` |
             | BakaSU | `${{ env.KSUVER }}` (`${{ env.KSU_BRANCH }}` @ `${{ env.KSU_SHORT_SHA }}` / `${{ env.KSU_TAG_NAME }}`) |
             | 钩子方式 | **Tracepoint Syscall Redirect Hook** (`CONFIG_KSU_TRACEPOINT_HOOK=y`) |
             | SUSFS | ❌ 未集成 (`CONFIG_KSU_SUSFS` 未启用) |
+            | EvoX 9.2 蓝牙修复模块 | `${{ env.BT_MOD_NAME }}`（恢复 `hal_audio_sysbta` SELinux 策略） |
             | AnyKernel3 SHA256 | `${{ env.ZIP_SHA256 }}` |
             | boot.img SHA256 | `${{ env.BOOT_IMG_SHA256 }}` |
+            | BT Fix Module SHA256 | `${{ env.BT_MOD_SHA256 }}` |
             | Image SHA256 | `${{ env.IMAGE_SHA256 }}` |
           tag_name: xun-bakasu-${{ env.KSUVER }}
           prerelease: false
           files: |
             dist/${{ env.ZIP_NAME }}
             dist/${{ env.BOOT_IMG_NAME }}
+            dist/${{ env.BT_MOD_NAME }}
           fail_on_unmatched_files: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -423,20 +437,21 @@ jobs:
         run: |
           {
             if [ "${{ job.status }}" = "success" ]; then
-              echo "## 🟢 Xiaomi Redmi Pad SE (xun) — BakaSU ${{ env.KSUVER }} (GKI 5.15, noSUSFS)"
+              echo "## 🟢 Xiaomi Redmi Pad SE (xun) — EvoX 9.2 BakaSU ${{ env.KSUVER }} (GKI 5.15, noSUSFS)"
             else
-              echo "## 🔴 Xiaomi Redmi Pad SE (xun) — BakaSU ${{ env.KSUVER }} (GKI 5.15, noSUSFS)"
+              echo "## 🔴 Xiaomi Redmi Pad SE (xun) — EvoX 9.2 BakaSU ${{ env.KSUVER }} (GKI 5.15, noSUSFS)"
             fi
             echo ""
             echo "| 项目 | 值 |"
             echo "|------|-----|"
             echo "| 设备 / SoC | Xiaomi Redmi Pad SE (\`xun\`) / \`SM6225\` |"
-            echo "| 目标系统 | Evolution X (Android 14) |"
+            echo "| 目标系统 | Evolution X 9.2 / 8.3 (Android 14) |"
             echo "| 内核基线 | AOSP GKI 2.0 \`${{ env.KERNEL_BRANCH }}\` (\`${{ env.KERNEL_RELEASE }}\`) |"
             echo "| BakaSU | \`${{ env.KSUVER }}\` (\`${{ env.KSU_BRANCH }}\` @ \`${{ env.KSU_SHORT_SHA }}\`) |"
             echo "| 钩子方式 | Tracepoint Syscall Redirect Hook (\`CONFIG_KSU_TRACEPOINT_HOOK=y\`) |"
             echo "| SUSFS | ❌ 未集成 |"
             echo "| AnyKernel3 | \`${{ env.ZIP_NAME }}\` (\`${{ env.ZIP_SHA256 }}\`) |"
             echo "| GKI v4 boot.img | \`${{ env.BOOT_IMG_NAME }}\` (\`${{ env.BOOT_IMG_SHA256 }}\`) |"
+            echo "| EvoX 9.2 蓝牙修复模块 | \`${{ env.BT_MOD_NAME }}\` (\`${{ env.BT_MOD_SHA256 }}\`) |"
             echo "| Raw Image SHA256 | \`${{ env.IMAGE_SHA256 }}\` |"
           } >> "$GITHUB_STEP_SUMMARY"

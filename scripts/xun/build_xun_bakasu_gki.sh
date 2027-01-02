@@ -240,11 +240,18 @@ ZIP_NAME="AK3_BakaSU_${KSU_VERSION}_noSUSFS_RedmiPadSE_xun_${KERNEL_RELEASE}.zip
   zip -r9 "${DIST_DIR}/${ZIP_NAME}" . -x "*.git*" -x "*.zip"
 )
 
+BT_MOD_NAME="KSU_Module_EvoX92_BT_Fix_RedmiPadSE_xun_v1.0.0.zip"
+(
+  cd "${REPO_ROOT}/modules/xun/evox92_bt_fix"
+  zip -r9 "${DIST_DIR}/${BT_MOD_NAME}" . -x "*.git*" -x "*.zip"
+)
+
 echo "============================================================"
 echo " Build & packaging complete!"
-echo "   Kernel Release : ${KERNEL_RELEASE}"
-echo "   Raw Image      : ${DIST_DIR}/Image"
-echo "   GKI v4 boot.img: ${DIST_DIR}/boot.img"
-echo "   AnyKernel3 Zip : ${DIST_DIR}/${ZIP_NAME}"
+echo "   Kernel Release   : ${KERNEL_RELEASE}"
+echo "   Raw Image        : ${DIST_DIR}/Image"
+echo "   GKI v4 boot.img  : ${DIST_DIR}/boot.img"
+echo "   AnyKernel3 Zip   : ${DIST_DIR}/${ZIP_NAME}"
+echo "   EvoX 9.2 BT Fix  : ${DIST_DIR}/${BT_MOD_NAME}"
 echo "============================================================"
-sha256sum "${DIST_DIR}/Image" "${DIST_DIR}/boot.img" "${DIST_DIR}/${ZIP_NAME}"
+sha256sum "${DIST_DIR}/Image" "${DIST_DIR}/boot.img" "${DIST_DIR}/${ZIP_NAME}" "${DIST_DIR}/${BT_MOD_NAME}"

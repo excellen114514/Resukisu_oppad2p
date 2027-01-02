@@ -105,6 +105,7 @@ su -c 'cat /sys/kernel/debug/devices_deferred'
 | 未压缩内核镜像 | `dist/Image` | ARM64 GKI 5.15 原始内核（可直接替换 `device/xiaomi/xun-kernel/kernel`） |
 | GKI v4 引导镜像 | `dist/boot.img` | `mkbootimg --header_version 4 --kernel Image` 生成，适配 `xun` 的 `boot` 分区 |
 | AnyKernel3 卡刷包 | `dist/AK3_BakaSU_*_noSUSFS_RedmiPadSE_xun_*.zip` | 基于 `Kernel-SU/AnyKernel3`，保留设备原 `boot` 头与参数，仅替换内核 `Image` |
+| EvoX 9.2 蓝牙修复模块 | `dist/KSU_Module_EvoX92_BT_Fix_RedmiPadSE_xun_v1.0.0.zip` | BakaSU / KernelSU 模块，通过 `sepolicy.rule` 恢复 `hal_audio_sysbta` 权限，免重编 ROM 修复 Evolution X 9.2 蓝牙音频 |
 
 ### 刷入参考（请先备份当前 `boot` 分区）
 
@@ -115,3 +116,8 @@ su -c 'cat /sys/kernel/debug/devices_deferred'
   fastboot reboot
   ```
 - 重启进入系统后，安装并打开 BakaSU Manager（或官方 KernelSU Manager，已开启 `CONFIG_KSU_MULTI_MANAGER_SUPPORT=y`）确认状态为 **Working / GKI**。
+
+### Evolution X 9.2 蓝牙音频修复说明
+
+- **故障根因**：`bangprovn/android_device_xiaomi_xun` 提交 `95ba268d`（Evolution X 9.2 构建前）从 `sepolicy/private/hal_audio_sysbta.te` 中移除了 `hal_server_domain(hal_audio_sysbta, hal_audio)` 与 `vendor_default_prop` 读取权限，导致 `system.bt-audio-hal`（`/system/bin/hw/android.hardware.bluetooth.audio-service-system`）在 SELinux enforcing 模式下无法向 `servicemanager` / `hwservicemanager` 注册 `sysbta` 蓝牙音频服务。
+- **修复方式**：刷入本仓库产出的 BakaSU 内核后，在 BakaSU Manager（或 KernelSU Manager）→ **模块** 中安装 `KSU_Module_EvoX92_BT_Fix_RedmiPadSE_xun_v1.0.0.zip` 并重启即可生效（`sepolicy.rule` 在启动期通过内核 SEPolicy 热补丁恢复 `halserverdomain` / `hal_audio` / `hal_audio_server` 属性与 Binder/HwBinder 权限，`service.sh` 会在开机后兜底确认 `IBluetoothAudioProviderFactory/sysbta` 已注册）。
