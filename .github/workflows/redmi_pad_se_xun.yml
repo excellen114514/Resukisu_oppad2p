@@ -169,7 +169,7 @@ jobs:
       - name: Patch fw_devlink io-channels false dependency (xun battery stack)
         run: |
           set -euo pipefail
-          PATCH="patches/xun/0001-of-property-fw-devlunk-ignore-io-channels.patch"
+          PATCH="${GITHUB_WORKSPACE}/patches/xun/0001-of-property-fw-devlunk-ignore-io-channels.patch"
           if git -C kernel_workspace/common apply --reverse --check "$PATCH" 2>/dev/null; then
             echo "fw_devlink io-channels patch 已应用"
           else
